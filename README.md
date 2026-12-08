@@ -73,7 +73,7 @@ Advice that doesn't compile is worse than no advice. This repo is a Cargo worksp
 
 | Crate | What it does |
 |---|---|
-| [`tools/skillcheck`](tools/skillcheck) | A Rust CLI that validates any Agent Skills folder: frontmatter, name/folder match, description length and triggers, unclosed code fences, broken links |
+| [`tools/skillcheck`](tools/skillcheck) | A Rust CLI that validates any Agent Skills folder: frontmatter, name/folder match, description length and triggers, unclosed code fences, broken links. 24 tests, including end-to-end CLI tests |
 | [`examples/error-handling`](examples/error-handling/src/lib.rs) | The error-handling skill's patterns as real, tested code |
 | [`examples/async-patterns`](examples/async-patterns/src/lib.rs) | Bounded concurrency, deadlines, `spawn_blocking`, graceful shutdown — tested with Tokio's paused clock |
 
@@ -86,10 +86,12 @@ cargo install --git https://github.com/XWvoo/rust-agent-skills skillcheck
 skillcheck ~/.claude/skills
 ```
 
+No Rust? Download a prebuilt binary for Linux, macOS or Windows from [Releases](https://github.com/XWvoo/rust-agent-skills/releases).
+
 ```text
 [WARN] my-deploy-skill
        warning: `description` should say when to use the skill (e.g. "Use when ...") so agents trigger it
-[FAIL] Notes
+[FAIL] notes
        error: `name` must be lowercase kebab-case (a-z, 0-9, -), got `Notes`
        error: `name` is `Notes` but the folder is `notes`; they must match
 [ OK ] rust-async-tokio
@@ -97,7 +99,9 @@ skillcheck ~/.claude/skills
 3 skills checked, 2 errors, 1 warning
 ```
 
-Flags: `--strict` (warnings fail), `--json` (for CI and scripts). Exit code 0 = pass, 1 = issues found, 2 = couldn't run.
+Flags: `--strict` (warnings fail), `--json` (for scripts), `--format github` (annotations that show up inline on pull requests). Exit code 0 = pass, 1 = issues found, 2 = couldn't run.
+
+It understands real Markdown: `~~~` and nested fences, link titles, `<angle-bracket>` links, images, and links inside `inline code` (ignored).
 
 ## Contributing
 
