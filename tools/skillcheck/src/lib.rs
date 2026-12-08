@@ -294,12 +294,14 @@ fn check_body(body: &str, skill_dir: Option<&Path>, issues: &mut Vec<Issue>) {
         )));
     }
 
-    let fences = body
-        .lines()
-        .filter(|l| l.trim_start().starts_with("```"))
-        .count();
-    if fences % 2 != 0 {
-        issues.push(Issue::error("unclosed ``` code fence"));
+    let mut fences = Fences::default();
+    for line in body.lines() {
+        fences.feed(line);
+    }
+    if let Some((line, marker)) = fences.unclosed() {
+        issues.push(Issue::error(format!(
+            "code block opened with {marker} on body line {line} is never closed"
+        )));
     }
 
     if let Some(dir) = skill_dir {
@@ -313,25 +315,118 @@ fn check_body(body: &str, skill_dir: Option<&Path>, issues: &mut Vec<Issue>) {
     }
 }
 
-/// Relative Markdown link targets (`[text](path)`) outside code fences.
+/// Tracks fenced code blocks the way CommonMark does: a fence is 3+ backticks
+/// or tildes (indented at most 3 spaces), and only a fence of the same
+/// character that is at least as long closes it.
+#[derive(Debug, Default)]
+struct Fences {
+    /// `(char, length, 1-based line)` of the currently open fence.
+    open: Option<(char, usize, usize)>,
+    line: usize,
+}
+
+impl Fences {
+    /// Feed the next line. Returns `true` if the line is inside a code block
+    /// (fence lines included), so it is not prose.
+    fn feed(&mut self, line: &str) -> bool {
+        self.line += 1;
+        let trimmed = line.trim_start_matches(' ');
+        let fence = if line.len() - trimmed.len() <= 3 {
+            parse_fence(trimmed)
+        } else {
+            None
+        };
+        match (self.open, fence) {
+            (None, Some((ch, len, _))) => {
+                self.open = Some((ch, len, self.line));
+                true
+            }
+            (Some((ch, len, _)), Some((c, n, bare))) if c == ch && n >= len && bare => {
+                self.open = None;
+                true
+            }
+            (Some(_), _) => true,
+            (None, None) => false,
+        }
+    }
+
+    /// The opening line and marker of a fence that was never closed.
+    fn unclosed(&self) -> Option<(usize, String)> {
+        self.open
+            .map(|(ch, len, line)| (line, ch.to_string().repeat(len)))
+    }
+}
+
+/// `(char, run length, nothing after the run)` if `s` starts with a fence.
+fn parse_fence(s: &str) -> Option<(char, usize, bool)> {
+    let ch = s.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let len = s.chars().take_while(|&c| c == ch).count();
+    if len < 3 {
+        return None;
+    }
+    let rest = &s[len..]; // `ch` is ASCII, so `len` is a byte index
+    if ch == '`' && rest.contains('`') {
+        return None; // a backtick fence's info string can't contain backticks
+    }
+    Some((ch, len, rest.trim().is_empty()))
+}
+
+/// Remove `inline code` spans so their contents aren't read as links.
+fn strip_inline_code(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '`' {
+            out.push(c);
+            continue;
+        }
+        let mut ticks = 1;
+        while chars.next_if_eq(&'`').is_some() {
+            ticks += 1;
+        }
+        // Skip to the matching run of the same length, if there is one.
+        let rest: String = chars.clone().collect();
+        let closer = "`".repeat(ticks);
+        match rest.find(&closer) {
+            Some(end) => {
+                let skip = rest[..end + ticks].chars().count();
+                for _ in 0..skip {
+                    chars.next();
+                }
+            }
+            None => out.push_str(&closer),
+        }
+    }
+    out
+}
+
+/// The file part of a link destination, or `None` if it's not a local file:
+/// strips `<...>`, an optional `"title"`, and any `#anchor`.
+fn local_target(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    let dest = match raw.strip_prefix('<') {
+        Some(inner) => inner.split('>').next().unwrap_or_default(),
+        None => raw.split_whitespace().next().unwrap_or_default(),
+    };
+    let path = dest.split('#').next().unwrap_or_default().trim();
+    let external = path.contains("://") || path.starts_with("mailto:");
+    (!path.is_empty() && !external).then_some(path)
+}
+
+/// Relative Markdown link and image targets outside code blocks and inline code.
 fn relative_links(body: &str) -> Vec<String> {
+    let mut fences = Fences::default();
     let mut links = Vec::new();
-    let mut in_fence = false;
     for line in body.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
+        if fences.feed(line) {
             continue;
         }
-        if in_fence {
-            continue;
-        }
-        let mut rest = line;
+        let prose = strip_inline_code(line);
+        let mut rest = prose.as_str();
         while let Some(start) = rest.find("](") {
             let after = &rest[start + 2..];
             let Some(end) = after.find(')') else { break };
-            let target = after[..end].split('#').next().unwrap_or_default().trim();
-            let is_external = target.contains("://") || target.starts_with("mailto:");
-            if !target.is_empty() && !is_external && !target.starts_with('#') {
+            if let Some(target) = local_target(&after[..end]) {
                 links.push(target.to_owned());
             }
             rest = &after[end..];
@@ -521,7 +616,7 @@ mod tests {
         assert!(
             check_doc(&d, "a", None)
                 .iter()
-                .any(|i| i.message.contains("fence"))
+                .any(|i| i.message.contains("never closed"))
         );
     }
 
@@ -529,6 +624,50 @@ mod tests {
     fn finds_relative_links_but_not_urls_or_code() {
         let body = "See [ref](references/x.md) and [web](https://a.b).\n```\n[no](skip.md)\n```\n";
         assert_eq!(relative_links(body), vec!["references/x.md".to_owned()]);
+    }
+
+    #[test]
+    fn link_titles_and_angle_brackets_are_not_part_of_the_path() {
+        let body =
+            "[a](ref/a.md \"Title\") [b](<ref/b c.md>) ![img](img.png 'alt') [c](ref/c.md#part)";
+        assert_eq!(
+            relative_links(body),
+            vec!["ref/a.md", "ref/b c.md", "img.png", "ref/c.md"]
+        );
+    }
+
+    #[test]
+    fn links_inside_inline_code_are_ignored() {
+        let body = "Real [x](x.md), code `[y](y.md)`, double ``[z](z.md) ` ok``.";
+        assert_eq!(relative_links(body), vec!["x.md"]);
+    }
+
+    #[test]
+    fn tilde_fences_hide_links_and_nested_backticks() {
+        let body = "~~~md\n```rust\n[no](no.md)\n```\n~~~\n[yes](yes.md)\n";
+        assert_eq!(relative_links(body), vec!["yes.md"]);
+        let d = doc(&format!("name: a\n{GOOD_DESC}"), body);
+        assert!(check_doc(&d, "a", None).is_empty());
+    }
+
+    #[test]
+    fn shorter_fence_does_not_close_longer_one() {
+        let d = doc(
+            &format!("name: a\n{GOOD_DESC}"),
+            "````md\n```\ninner\n```\n",
+        );
+        let issues = check_doc(&d, "a", None);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.message.contains("`````") || i.message.contains("````"))
+        );
+    }
+
+    #[test]
+    fn indented_code_fence_over_three_spaces_is_not_a_fence() {
+        let d = doc(&format!("name: a\n{GOOD_DESC}"), "    ```\nnot a fence\n");
+        assert!(check_doc(&d, "a", None).is_empty());
     }
 
     #[test]
