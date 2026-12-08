@@ -1,0 +1,20 @@
+[package]
+name = "skillcheck"
+version = "0.1.0"
+description = "Validate Agent Skills (SKILL.md folders) for any AI coding agent"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
