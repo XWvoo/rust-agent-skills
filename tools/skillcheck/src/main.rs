@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use skillcheck::{Report, Severity};
 
 /// Validate Agent Skills (folders with a SKILL.md) before you ship them.
@@ -11,7 +11,7 @@ use skillcheck::{Report, Severity};
 #[command(
     version,
     about,
-    after_help = "EXAMPLES:\n  skillcheck skills\n  skillcheck skills/rust-testing --strict\n  skillcheck ~/.claude/skills --json"
+    after_help = "EXAMPLES:\n  skillcheck skills\n  skillcheck skills/rust-testing --strict\n  skillcheck ~/.claude/skills --json\n  skillcheck skills --format github   (in GitHub Actions)"
 )]
 struct Cli {
     /// A skill folder, or a folder of skill folders
@@ -22,9 +22,23 @@ struct Cli {
     #[arg(long)]
     strict: bool,
 
-    /// Print results as JSON
-    #[arg(long)]
+    /// Output format
+    #[arg(long, value_enum, default_value_t = Format::Human)]
+    format: Format,
+
+    /// Shorthand for `--format json`
+    #[arg(long, conflicts_with = "format")]
     json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Format {
+    /// Readable report
+    Human,
+    /// Machine-readable JSON on stdout
+    Json,
+    /// GitHub Actions annotations (errors show inline on pull requests)
+    Github,
 }
 
 fn main() -> ExitCode {
@@ -55,12 +69,15 @@ fn run(cli: &Cli) -> Result<bool> {
     let errors: usize = reports.iter().map(|r| r.count(Severity::Error)).sum();
     let warnings: usize = reports.iter().map(|r| r.count(Severity::Warning)).sum();
 
+    let format = if cli.json { Format::Json } else { cli.format };
     let mut out = std::io::stdout().lock();
-    if cli.json {
-        serde_json::to_writer_pretty(&mut out, &reports)?;
-        writeln!(out)?;
-    } else {
-        print_human(&mut out, &reports, errors, warnings)?;
+    match format {
+        Format::Json => {
+            serde_json::to_writer_pretty(&mut out, &reports)?;
+            writeln!(out)?;
+        }
+        Format::Github => print_github(&mut out, &reports)?,
+        Format::Human => print_human(&mut out, &reports, errors, warnings)?,
     }
 
     Ok(errors == 0 && (!cli.strict || warnings == 0))
@@ -82,10 +99,9 @@ fn print_human(
     };
 
     for report in reports {
-        let label = report
-            .name
-            .clone()
-            .unwrap_or_else(|| report.path.display().to_string());
+        // The folder name is what the user can find on disk, even when the
+        // frontmatter `name` is wrong or missing.
+        let label = folder_name(report);
         let status = if report.count(Severity::Error) > 0 {
             paint("31", "FAIL")
         } else if report.count(Severity::Warning) > 0 {
@@ -111,5 +127,41 @@ fn print_human(
         plural(errors, "error"),
         plural(warnings, "warning")
     )?;
+    Ok(())
+}
+
+fn folder_name(report: &Report) -> String {
+    report.path.file_name().map_or_else(
+        || report.path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// One `::error`/`::warning` workflow command per issue, anchored to the
+/// skill's SKILL.md so GitHub shows it on the file in pull requests.
+fn print_github(out: &mut impl Write, reports: &[Report]) -> Result<()> {
+    // Workflow command data must escape %, CR and LF; properties also `:` and `,`.
+    let data = |s: &str| {
+        s.replace('%', "%25")
+            .replace('\r', "%0D")
+            .replace('\n', "%0A")
+    };
+    let prop = |s: &str| data(s).replace(':', "%3A").replace(',', "%2C");
+    for report in reports {
+        let file = report.path.join("SKILL.md");
+        for issue in &report.issues {
+            let level = match issue.severity {
+                Severity::Error => "error",
+                Severity::Warning => "warning",
+            };
+            writeln!(
+                out,
+                "::{level} file={},title={}::{}",
+                prop(&file.to_string_lossy()),
+                prop(&format!("skillcheck: {}", folder_name(report))),
+                data(&issue.message)
+            )?;
+        }
+    }
     Ok(())
 }
